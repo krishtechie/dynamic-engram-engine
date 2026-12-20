@@ -1,4 +1,4 @@
-<p align="center">
+> **Status (2026-12-20): `X3 · RETIRE` — SSD Cache v2 is closed.** Despite strong Intel N100 throughput (~10–11 tok/s, ~3.4–5.0 s prefill), secondary `A2-8L` quantization of dense layers + `SmoothQuant` (`a=0.80`) before `FWHT` causes severe quality loss vs `--native`. See [CLOSING.md](CLOSING.md), [RESULTS.md](RESULTS.md) (`R-18`), and [docs/OPENMP_B4_AUDIT.md](docs/OPENMP_B4_AUDIT.md).<p align="center">
   <img src="assets/banner.png" alt="dynamic-engram-engine — Offline C++20 MoE + Engram Engine for Intel N100" width="100%" />
 </p>
 
