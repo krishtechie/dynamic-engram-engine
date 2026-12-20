@@ -21,13 +21,24 @@ Second JTBD (research): *"I want a platform for experiments with weight tiering,
 | **Edge-inference researcher** | a controlled testbed: precision tiering, `io_uring`, speculation, measurements | readable kernels, a 4K-aligned cache format, experimental flags | a stable API, reproducibility without a quiet machine |
 | **Anti-persona: application teams** | server, batching, tool-calling, multiple models | — | **deliberately out of scope** (see §4) |
 
-## 3. Value proposition (honestly stated)
+## 3. Value proposition (honestly stated, after the closure)
 
-**11.4 tok/s at 1142 MB of traffic per token on an N100.** For comparison: `llama.cpp` with the same Q4_K_M on the same machine streams ~1.7–1.9 GB/token → ~7.5 tok/s.
+**This engine exists to show what fits in 16 GB of single-channel DDR4, not how fast it runs.** A 35B-MoE
+(57B with the static Engram) with a tiered SSD cache does run on an Intel N100 with 16 GB, at 10.1–10.8 tok/s
+on the cached path and 3.3–3.6 tok/s natively (`RESULTS.md` R-15). That is the aperture claim, and it holds.
 
-The entire gain **comes from bit-width, not from kernels**: trunk at 3.06 bpw, experts at 2.06/3.06 bpw, DeltaNet state in FP16, KV in INT8, `lm_head` screened by a 1-bit sketch. That is the point of the product — *compression plus tiering as a mixed-precision mechanism on single-channel DDR4 hardware*.
+The speed claim does not survive. The cache writes 1142 MB of DRAM traffic per token (R-01, 13.0 GB/s — about
+60 % of this machine's measured 21.67 GB/s STREAM clean read) and it buys ~3× decode and ~8× prefill — **at a
+fidelity cost the project's own gate refused**: 62.5 % top-1 and KL 3.06 at the worst prompt, against a bar of
+95 % / 0.05 fixed before the measurement (R-11). No single stage explains it (+2.5 points at best, R-18), and
+the error accumulates with sequence depth — 85–97.5 % top-1 at positions 10–49, 57–69 % past position 50
+(R-19). Verdict: **X3 · RETIRE** (`CLOSING.md`). The cache stays behind its flags as a research artefact.
 
-**The price of that gain is currently unknown.** Closing that unknown (DEE-101) is a precondition for v1.0 — see §6.
+What is left as a usable statement, and it is narrow on purpose: *"a 57B-parameter model runs at all on a
+16 GB N100, and for the first ~50 generated tokens a tiered cache reproduces the native next token ~87–97 %
+of the time before the shared state amplifies the divergence."* Nothing here promises Q4_K_M quality, and no
+comparison against `llama.cpp` is quoted: the number that used to be in this section had no `RESULTS.md`
+entry and cannot be reproduced with this model (R-17).
 
 ## 4. What this is NOT (deliberate non-goals)
 
@@ -35,35 +46,39 @@ The entire gain **comes from bit-width, not from kernels**: trunk at 3.06 bpw, e
 2. **Not a server.** No batching, no concurrency, no priorities, no auth. `--json-chat` is an interface for one local GUI, not an API.
 3. **Not a desktop tool to use next to a browser.** 1.7–2.7× slowdown under background load is documented; four cores have no headroom.
 4. **No tool-calling, grammars or structured output.** If you need those, use `llama.cpp`.
-5. **No Q4_K_M quality guarantee.** Until DEE-101 lands we do not know what we lose, so we promise nothing.
+5. **No Q4_K_M quality guarantee — and now a measured negative one.** The stack costs 24–38 points of top-1 (`RESULTS.md` R-11); the cache path is a speed/aperture experiment, not a fidelity-preserving mode.
 6. **Not cross-platform.** Linux x86_64, AVX-VNNI, `io_uring`. Windows/macOS are out of scope.
 
 ## 5. KPIs and thresholds
 
 | # | Metric | Today | v1.0 threshold | How it is measured | CI gate |
 |---|---|---:|---:|---|---|
-| K1 | **Top-1 agreement vs `llama.cpp` (temp 0, 200 tok)** | **unknown** | ≥ 95 % | `tools/quality_eval.py` | yes |
-| K2 | **KL(ref‖test) on top-k** | unknown | ≤ 0.05 | same | yes |
-| K3 | **PPL ratio on 20 KB (PL+EN+code)** | unknown | ≤ 1.03 | same | yes |
-| K4 | Throughput `PURE_AR`, `--gen 400` | 87.7 ms/t = 11.4 tok/s | ≥ 11.4 tok/s (no regression) | README §Benchmarking | no (hardware) |
+| K1 | **Top-1 agreement vs the native path (temp 0, teacher-forced, 200 tok)** | **62.5 % worst (R-11)** | ≥ 95 % | `tools/gate_g1.sh` | yes |
+| K2 | **KL(ref‖test) on top-k** | **3.06 worst (R-11)** | ≤ 0.05 | same | yes |
+| K3 | **PPL ratio over the replayed token sequence** | in `g1_work/metrics/*.json` | ≤ 1.03 | same | yes |
+| K4 | Throughput, cache vs native | cache 10.1–10.8 tok/s vs native 3.3–3.6 tok/s (R-15) | ≥ 11.4 tok/s (no regression) | gate runs / README §Benchmarking | no (hardware) |
 | K5 | MoE GB/s | 10.9 | ≥ 15.0 | `--profile-dense` / stage counters | no |
 | K6 | `VmRSS` / `VmSwap` | 6.96 GiB / 0 | ≤ 7.5 GiB / 0 | `/proc/self/status` | no |
 | K7 | Startup | 12.2 s | ≤ 15 s | banner | no |
 | K8 | Kernel numeric tests | **8/8 PASS (new)** | must stay green | `ctest` | yes |
 | K9 | Cache integrity | none | `--verify-cache` + checksum | CLI | yes (nightly) |
+| K10 | Tokenizer ingest, 4 MiB doc (cold cache) | 183–223 ms (was 1.26–1.57 s) | ≥ 5× vs the reference encoder, IDs identical | `dynamic_engram_tokenizer_bench` | yes (`ctest -R tokenizer_ids`) |
 
 Rule: **K1–K3 matter more than K4–K7.** A faster engine of unknown fidelity is a negative-value product.
 
 ## 6. Definition of Done — v1.0 "usable"
 
-- [ ] **DEE-101** — quality harness; K1–K3 measured and written into `RESULTS.md` with the command and the commit hash.
+- [x] **DEE-101** — measured 2026-12-20: K1 62.5 % / K2 3.06 worst case, **gate failed**, verdict NARROW (`RESULTS.md` R-11). The harness works; the product claim does not.
 - [x] **DEE-102** — kernel numeric tests for A2-4L/A2-8L in `ctest` (8 assertions, no model file needed).
+- [x] **DEE-101b** — the logit dump exists on both ends of the harness: engine JSONL out, gate JSONL in, integration test in `ctest`. Run on hardware 2026-12-20: K1/K2 measured, gate failed (see DEE-101 above).
+- [x] **DEE-114** — the cache build can be forced to the reference-safe A2-8L layout, and `tools/gate_g1.sh` performs the whole matrix + verdict in one command.
+- [x] **DEE-113** — tokenizer fast path (integer merge keys, bounded pretoken cache, single-pass special scan); differential ID test in `ctest`; two silent-data-loss defects fixed.
 - [x] **DEE-103** — `--profile-dense` no longer reports zeros in `PURE_AR`; no measurement means an explicit message.
 - [x] **DEE-104** — a single source of truth for numbers (`RESULTS.md`); the README↔BENCHMARK contradiction is removed.
-- [ ] **DEE-105** — MoE: row-block flattening, K5 ≥ 15 GB/s, with an equivalence test.
-- [ ] **DEE-106** — cache integrity (`--verify-cache` plus a checksum written by `--build-cache`).
-- [ ] **DEE-107** — `mlock`, a memory budget and automatic `--hot-experts` degradation under pressure.
-- [ ] **DEE-108** — one CI workflow (`.github/workflows/ci.yml`): build + `ctest` + harness `--self-test`.
+- [ ] ~~**DEE-105**~~ — withdrawn: decode already runs at the DRAM wall (R-01), so a faster GEMV changes prefill latency only. Reopens at ≥ 50 GB/s of bandwidth.
+- [ ] ~~**DEE-106**~~ — withdrawn: hardening for a format the closure retires.
+- [ ] ~~**DEE-107**~~ — withdrawn, same reason as DEE-106; the `[MEM-GUARD]` cap that already exists stays.
+- [x] **DEE-108** — one CI workflow (`.github/workflows/ci.yml`): build + `ctest` + harness `--self-test`.
 
 ## 7. Roadmap
 
@@ -74,13 +89,33 @@ Rule: **K1–K3 matter more than K4–K7.** A faster engine of unknown fidelity 
 | DEE-102 | kernel numeric tests | `ctest` green; GEMV vs reference < 1e-4; SNR inside the expected window |
 | DEE-103 | `--profile-dense` fix | sub-stages measured in `PURE_AR`; missing data reported on stderr |
 | DEE-104 | `RESULTS.md` + README/BENCHMARK corrections | every figure has a status and a source; no contradictions |
+| DEE-101b | `--dump-logits-jsonl` (engine side) + `--skip-ref/--skip-test/--max-pos` and `--json-out` in the gate | `tests/logit_dump.test.cpp` proves the dump feeds `quality_eval.py`; a jittered dump still fails the gate |
+| DEE-114 | `--expert-fmt {auto\|a2_8l\|hybrid}` on `--build-cache`, `[CACHE-LAYOUT]` summary, `tools/gate_g1.sh` | one command produces the G1 matrix and prints a verdict; the cache header already stored the per-layer format, so the reader needed no change |
+| DEE-113 | tokenizer fast path + differential ID test (added 2026-12-20) | `ctest -R tokenizer_ids` green; ≥ 5× on a 4 MiB document with identical IDs; absent special tag and missing merge result no longer drop text |
+
+### Final state (2026-12-20) — verdict X3, project closed
+
+The tiered A2 cache was measured against the engine's own native path and **failed** (worst top-1 62.5 %,
+KL 3.06). Per the criterion fixed in advance, the cache is a research artefact until attribution says
+otherwise. The single most useful open question is not "how do we speed it up" but **which approximation
+costs the fidelity** — going from 2.40 bpw in 34 layers to 3.06 bpw in 40 bought only +3 points, so the
+expert quantisation is not the main term.
+
+DEE-115 has since answered it: the 1-bit `lm_head` sieve and the Q4_0 Hyper-Connection path together recover
+under 8 % of the gap (R-18), and the loss grows with position — 85–97.5 % top-1 at positions 10–49 versus
+57–69 % beyond 50 (R-19). The amplifier is in the shared state (INT8 KV re-quantised every token, FP16
+DeltaNet state), not in one cache stage. Under the rule fixed in `CLOSING.md` §3 that is **X3 · RETIRE**: the
+cache leaves the default flow, the format code and its tests stay as the negative result, and the speed
+headline (≈3× decode, ≈8× prefill, R-15) is withdrawn with the fidelity it cost.
 
 ### Next (two weeks)
 | ID | Goal | Acceptance |
 |---|---|---|
-| DEE-101b | wire logit dumps from `llama.cpp` (its `--save-all-logits` → JSONL) and from our CLI (`--dump-top-k` → JSONL) | one command produces K1–K3 |
+| **DEE-115** | **Attribute the G1 loss**: `tools/gate_attrib.sh` replays the same token sequences with `--sieve-k 250000`, `--exact-q8-hc`, and both | one stage explains most of the 30-point gap, or none does and the cache format is retired |
+| DEE-116 | if the 1-bit `lm_head` sieve is the term: make `--sieve-k` adaptive and re-measure K1 | K1 ≥ 95 % with the sieve on, or the sieve is removed from the default path |
 | DEE-105 | MoE: `gemv_*_multi_raw(ptr[], n_exp, ...)`, 8 experts × 32 row-blocks across 4 threads | bit-exact equivalence test vs 8 separate calls; K5 ≥ 15 GB/s on device |
 | DEE-106 | cache: `--verify-cache` plus checksum | a corrupted file is caught before start, not after 200 tokens |
+| DEE-101c | wire `llama.cpp --save-all-logits` into the same JSONL schema (its own positions must be sliced with `--skip-ref/--max-pos`) | K1–K3 measured against an independent engine, not only against `--native` |
 | DEE-109 | roof re-measurement: the same kernel on 51 MB (i.e. not L3-resident) | the number lands in `RESULTS.md`; end of the "34 %" argument |
 
 ### Later (quarter)
@@ -98,12 +133,23 @@ Rule: **K1–K3 matter more than K4–K7.** A faster engine of unknown fidelity 
 
 | Risk | Impact | Mitigation | Status |
 |---|---|---|---|
-| Five unmeasured approximations | a product with no fidelity guarantee | DEE-101 (+ optionally FP32 state) | **open, blocking** |
+| Five stacked approximations cost 24–38 points of top-1 (`RESULTS.md` R-11), and the error accumulates with depth (R-19) | fluent output that is not the model's output | attributed (R-18), verdict X3, cache retired, speed claim withdrawn — `CLOSING.md` | **closed with verdict** |
 | Single hard-coded geometry | no market beyond one model | accepted as a non-goal | closed |
 | No cache checksums | silent weight corruption = fluent wrong text | DEE-106 | open |
 | Memory pressure (5.56 GiB anon, no `mlock`) | 10× slowdown, OOM | DEE-107 | open |
 | Inconsistent documentation | loss of reader trust | DEE-104 (done) | closed |
 | Bus factor of one (227 KB header, 5 days of commits) | the project dies with its author | split translation units + CI (DEE-108) | open |
+
+## 8b. Close-out (2026-12-20)
+
+- **Verdict:** X3 · RETIRE, applied by the thresholds fixed in `CLOSING.md` §3 before the attribution ran.
+- **Closed:** DEE-101, 101b, 102, 103, 104, 108, 113, 114, 115.
+- **Withdrawn with a reason:** DEE-105, 106, 107, 109 (see §6 and the ledger above).
+- **Carried forward, unowned:** DEE-101c (independent `llama.cpp` anchor — expected `N/A`, needs a preflight
+  to prove the build can load this model with the Engram and be forced onto a fixed token sequence), and
+  DEE-116 (only if the sieve is ever shown to matter — it is not, R-18).
+- **Reopens only on:** configurable KV/state precision that exonerates the R-19 amplifier, ≥ 50 GB/s of
+  bandwidth, or a rebuilt A2 packing re-measured under protocol v4.
 
 ## 9. Working agreements
 

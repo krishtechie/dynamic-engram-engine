@@ -66,6 +66,19 @@ def load_dump(path, topn):
     return recs
 
 
+def slice_dump(recs, skip=0, max_pos=None):
+    """Trim a dump to the positions an engine actually generated.
+
+    A reference engine dumps logits for prompt tokens as well; the engine under test dumps only
+    committed output tokens. Slicing the reference (and optionally capping the length) makes the two
+    position sets comparable without hand-editing files. Positions are renumbered from 0.
+    """
+    out = recs[skip:] if skip else list(recs)
+    if max_pos is not None:
+        out = out[:max_pos]
+    return [{"pos": i, "topk": r["topk"], "next_id": r["next_id"]} for i, r in enumerate(out)]
+
+
 def softmax_from_logits(pairs):
     """Softmax over an explicit id->logit mapping (log-sum-exp stabilised)."""
     m = max(l for _, l in pairs)
@@ -144,6 +157,27 @@ def compare(ref, test, topn=20):
         out["ppl_test"] = math.exp(ppl_test / ppl_n)
         out["ppl_ratio"] = out["ppl_test"] / out["ppl_ref"]
     return out
+
+
+def window_report(ref, test, topn, win):
+    """Per-window top-1 / KL, so an aggregate number cannot hide where the divergence lives.
+
+    A loss that is *per token* (wrong weights everywhere) is flat across windows. A loss that
+    *accumulates* (quantised KV cache, drifting recurrent state) gets worse with position. Both
+    produce the same aggregate, and the difference decides what to fix.
+    """
+    ref = sorted(ref, key=lambda r: r["pos"])
+    test = sorted(test, key=lambda r: r["pos"])
+    print()
+    print(f"{'positions':>12} {'top-1 %':>9} {'KL':>9} {'top-20 %':>9} {'ppl ratio':>10}")
+    for start in range(0, len(ref), win):
+        stop = min(start + win, len(ref))
+        seg = compare(ref[start:stop], test[start:stop], topn)
+        ppl = seg.get("ppl_ratio")
+        print(f"{start:5d}-{stop - 1:<6d} {seg['top1_agree'] * 100:9.2f} {seg['kl_topk']:9.4f} "
+              f"{seg['top20_overlap'] * 100:9.2f} {ppl if ppl is not None else float('nan'):10.3f}")
+    print()
+    return ref, test
 
 
 def logprob_of(pairs, token_id):
@@ -265,6 +299,14 @@ def cmd_self_test():
         m_order = compare(ra, rb)
         check("reversed file order still matches", abs(m_order["top1_agree"] - 1.0) < 1e-12)
 
+    # Slicing: a reference dump that also contains prompt positions must still line up.
+    padded = [{"pos": i, "topk": ref[0]["topk"], "next_id": None} for i in range(7)] + ref
+    sliced = slice_dump(padded, skip=7, max_pos=32)
+    check("slice_dump drops prompt positions", [r["pos"] for r in sliced] == list(range(32)))
+    m_slice = compare(sliced, slice_dump(ref, max_pos=32))
+    check("sliced reference matches the unpadded dump", abs(m_slice["top1_agree"] - 1.0) < 1e-12)
+    check("slice_dump caps the length", len(slice_dump(ref, max_pos=5)) == 5)
+
     thr = {"min_top1": 0.95, "max_kl": 0.05, "max_dlogit": 0.5}
     check("gate passes on identical dumps", report(m_same, thr) == [])
     check("gate fails on jittered dumps", report(m_pert, thr) != [])
@@ -284,6 +326,12 @@ def main():
     ap.add_argument("--min-top1", type=float, default=0.95)
     ap.add_argument("--max-kl", type=float, default=0.05)
     ap.add_argument("--max-dlogit", type=float, default=0.5)
+    ap.add_argument("--skip-ref", type=int, default=0, help="drop the first N records of the reference dump")
+    ap.add_argument("--skip-test", type=int, default=0, help="drop the first N records of the test dump")
+    ap.add_argument("--max-pos", type=int, default=None, help="compare at most N positions (from the start)")
+    ap.add_argument("--json-out", help="write the metrics of this comparison to a JSON file")
+    ap.add_argument("--by-window", type=int, default=0, metavar="N",
+                    help="also print top-1/KL per window of N positions (is the loss per-token or accumulated?)")
     args = ap.parse_args()
 
     if args.self_test:
@@ -299,10 +347,21 @@ def main():
         print(f"perturbed -> {'PASS (unexpected)' if not fails_b else 'FAIL as expected: ' + ','.join(fails_b)}")
         return 0
     if args.compare:
-        ref = load_dump(args.compare[0], args.topn)
-        test = load_dump(args.compare[1], args.topn)
+        ref = slice_dump(load_dump(args.compare[0], args.topn), args.skip_ref, args.max_pos)
+        test = slice_dump(load_dump(args.compare[1], args.topn), args.skip_test, args.max_pos)
+        if args.skip_ref or args.skip_test or args.max_pos is not None:
+            print(f"slicing: ref {len(ref)} positions, test {len(test)} positions")
         thr = {"min_top1": args.min_top1, "max_kl": args.max_kl, "max_dlogit": args.max_dlogit}
-        fails = report(compare(ref, test, args.topn), thr)
+        if args.by_window > 0:
+            window_report(ref, test, args.topn, args.by_window)
+        metrics = compare(ref, test, args.topn)
+        fails = report(metrics, thr)
+        if args.json_out:
+            metrics = dict(metrics)
+            metrics["pass"] = not fails
+            metrics["failed_checks"] = fails
+            with open(args.json_out, "w", encoding="utf-8") as f:
+                json.dump(metrics, f, indent=2, sort_keys=True)
         if fails:
             print(f"\nRESULT: FAIL ({', '.join(fails)})")
             return 1
