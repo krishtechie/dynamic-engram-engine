@@ -1,0 +1,17 @@
+{
+  "dlogit": 1.545711406707265,
+  "failed_checks": [
+    "top1_agree",
+    "kl_topk",
+    "dlogit"
+  ],
+  "kl_topk": 24.80269554754329,
+  "pass": false,
+  "positions": 200,
+  "ppl_ratio": 1.1868318060293552,
+  "ppl_ref": 1.1550805800705957,
+  "ppl_test": 1.3708863709546204,
+  "tokens_measured": 5,
+  "top1_agree": 0.025,
+  "top20_overlap": 0.05375000000000003
+}

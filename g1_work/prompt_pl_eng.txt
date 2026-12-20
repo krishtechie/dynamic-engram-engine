@@ -1,0 +1,2 @@
+Jesteś serwisantem. Wyjaśnij w pięciu punktach, jak sprawdzić ciśnienie sprężania w silniku
+spalinowym, jakie wartości są prawidłowe i co oznacza zbyt niskie ciśnienie w jednym cylindrze.

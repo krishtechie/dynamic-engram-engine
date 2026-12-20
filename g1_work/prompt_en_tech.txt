@@ -1,0 +1,2 @@
+You are a maintenance engineer. Explain in five numbered steps how to torque the cylinder head
+bolts of a small four-stroke engine, and state the consequences of over-torquing.

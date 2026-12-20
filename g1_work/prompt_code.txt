@@ -1,0 +1,2 @@
+Write a C++20 function that reads a binary file in 4 KiB aligned blocks and returns the number of
+blocks whose CRC32C does not match a checksum table. Include the error handling.
