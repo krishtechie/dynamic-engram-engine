@@ -4,15 +4,12 @@
 
 # dynamic-engram-engine
 
-> **Status 2026-12-20 — closed with verdict X3 · RETIRE.** The tiered cache keeps 62.5 % top-1 against the
-> engine's own native path (KL 3.06) while being ~3× faster; the bar fixed in advance was 95 %, and no single
-> approximation stage explains the loss (+2.5 points at best, `RESULTS.md` R-18). Worse, the loss **grows with
-> depth**: 85–97.5 % top-1 for positions 10–49, 57–69 % beyond 50 (R-19). The cache stays as a research
-> artefact behind its flags, not as a quality-preserving mode, and the speed headline is withdrawn. Verdict,
-> thresholds and reproduction: [CLOSING.md](CLOSING.md). What survives: the tokenizer fast path, the
-> logit-dump measurement rig and the model-free test suite.
+> **Status 2026-12-21 — project closed (`X3 · RETIRE` for tiered cache v2; native AVX-VNNI verified at Gate G1 PASS).**
+> - **Tiered cache v2 (`A2-8L / HYBRID`) is retired:** keeps `62.5 %` top-1 against the engine's own native path (`KL 3.06`) against a pre-committed `95 % / 0.05` bar, with error growing with depth (`85–97.5 %` at pos `10–49` → `57–69 %` beyond `50`, see [RESULTS.md](RESULTS.md) R-11/R-18/R-19).
+> - **What works (`--native`, commit `db8f1d7`):** per-32 `BlockQ8_0` AVX-VNNI kernels (`Q8_0`, `Q4_K`, `Q5_K`, zero-alloc `IQ4_XS`) + exact FP32 MoE router speed up `--native` **2.0–2.9×** (`replay 2.10 → 4.73 tok/s`, `gen 30 avg 2.12 → 4.29 tok/s`, `BEST 5.81 tok/s`, `dense 18.76 GB/s`) with **Gate G1 PASS on `en_tech`** (`97.50 %` top-1, `KL = 0.04837`).
+> - **Full closing report, benchmarks, refuted hypotheses, and lessons for others:** **[POSTMORTEM.md](POSTMORTEM.md)** · Runbook: **[CLOSING.md](CLOSING.md)** · Authoritative numbers: **[RESULTS.md](RESULTS.md)** · Determinism audit: **[docs/OPENMP_B4_AUDIT.md](docs/OPENMP_B4_AUDIT.md)**.
 
-**Website:** [dee.titkin.com](https://dee.titkin.com) · **Benchmarks:** [BENCHMARK.md](BENCHMARK.md) · **License:** [Apache 2.0](LICENSE)
+**Website:** [dee.titkin.com](https://dee.titkin.com) · **Post-Mortem:** [POSTMORTEM.md](POSTMORTEM.md) · **Results:** [RESULTS.md](RESULTS.md) · **Benchmarks:** [BENCHMARK.md](BENCHMARK.md) · **License:** [Apache 2.0](LICENSE)
 
 Offline, zero-dependency C++20 MoE + Engram inference engine and local knowledge base for low-TDP edge CPUs — developed and benchmarked on a **GMKtec NucBox G3** (**Intel N100**, 4 Gracemont cores, 1× DDR4-3200 16 GB RAM, Intel UHD Xe-LP iGPU, NVMe, **0 MiB process swap**).
 
