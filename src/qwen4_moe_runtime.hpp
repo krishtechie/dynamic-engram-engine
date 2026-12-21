@@ -1347,7 +1347,7 @@ struct Qwen4MoeRuntime {
             // ---- MoE FFN (256 experts: 8 routed + 1 shared) ----
             const double tm0 = now_ms();
             float rlog[N_EXPERTS];
-            gemv_ggml_avx2(L.router_q8.data(), 8, mixed_x.data(), rlog, N_EXPERTS, D_MODEL, num_threads);
+            gemv_q8_0_fp32_exact(L.router_q8.data(), mixed_x.data(), rlog, N_EXPERTS, D_MODEL, num_threads);
             float rmax = rlog[0];
             for (int e = 1; e < N_EXPERTS; ++e) if (rlog[e] > rmax) rmax = rlog[e];
             float rsum = 0.0f;

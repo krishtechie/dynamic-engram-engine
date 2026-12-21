@@ -1142,9 +1142,199 @@ inline void vec_dot_q5_k_avx2_batch(
     vec_dot_q5_k_avx2_xB<4>(row_src, xs, K, out_b);
 }
 
+// Fast AVX-VNNI (vpdpbusd) Q4_K x Q8_0 (per-32 activation scale!) dot product.
+// Zero vpmulld, zero per-block hsum, and 8x finer activation quantization than Q8_K
+// (critical for SwiGLU outliers in ffn_down_exps so Gate G1 KL stays <= 0.05!).
+inline float vec_dot_q4_k_q8_0_vnni(const uint8_t *row_src, const BlockQ8_0 *xq, int K) noexcept {
+    const int nb = K / 256;
+    const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+    const __m256i zero    = _mm256_setzero_si256();
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    float min_acc = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t *bp = row_src + static_cast<std::size_t>(b) * Q4_K_BLOCK_BYTES;
+        uint16_t d_bits = 0, dmin_bits = 0;
+        std::memcpy(&d_bits, bp, 2);
+        std::memcpy(&dmin_bits, bp + 2, 2);
+        const float d    = gguf_f16_to_f32(d_bits);
+        const float dmin = gguf_f16_to_f32(dmin_bits);
+        const uint8_t *scales = bp + 4;
+        const uint8_t *qs     = bp + 16;
+        const BlockQ8_0 *xb   = xq + static_cast<std::size_t>(b) * 8ULL;
+
+        float blk_min = 0.0f;
+        for (int g = 0; g < 4; ++g) {
+            uint8_t sc1 = 0, mn1 = 0, sc2 = 0, mn2 = 0;
+            gguf_get_scale_min_k4(2 * g + 0, scales, sc1, mn1);
+            gguf_get_scale_min_k4(2 * g + 1, scales, sc2, mn2);
+
+            const __m256i qv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(qs + g * 32));
+            const __m256i lo = _mm256_and_si256(qv, mask_0f);
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(qv, 4), mask_0f);
+
+            const BlockQ8_0 &x1 = xb[2 * g + 0];
+            const BlockQ8_0 &x2 = xb[2 * g + 1];
+            const __m256i p1 = _mm256_dpbusd_epi32(zero, lo, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x1.qs)));
+            const __m256i p2 = _mm256_dpbusd_epi32(zero, hi, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x2.qs)));
+
+            acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d * static_cast<float>(sc1) * x1.d), _mm256_cvtepi32_ps(p1), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d * static_cast<float>(sc2) * x2.d), _mm256_cvtepi32_ps(p2), acc1);
+            // bias_q4 == -8.0f * d_x * sum(qs), so +0.125f * dmin * mn * bias_q4 == -dmin * mn * d_x * sum(qs)
+            blk_min += static_cast<float>(mn1) * x1.bias_q4 + static_cast<float>(mn2) * x2.bias_q4;
+        }
+        min_acc += (0.125f * dmin) * blk_min;
+    }
+    return hsum256_ps_qk(_mm256_add_ps(acc0, acc1)) + min_acc;
+}
+
+inline void gemv_q4_k_vnni(const uint8_t *w_base, const float *x, float *y, int M, int K, int num_threads) {
+    alignas(64) BlockQ8_0 xq_stack[512]; // supports up to K = 16384 on stack
+    assert(K / 32 <= 512);
+    quantize_row_q8_0_fast(x, xq_stack, K);
+    const std::size_t row_bytes = static_cast<std::size_t>(K / 256) * Q4_K_BLOCK_BYTES;
+    #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1 && M >= 16)
+    for (int m = 0; m < M; ++m) {
+        y[m] = vec_dot_q4_k_q8_0_vnni(w_base + static_cast<std::size_t>(m) * row_bytes, xq_stack, K);
+    }
+}
+
+inline void gemv_q8_0_fp32_exact(const uint8_t *w_base, const float *x, float *y, int M, int K, int num_threads) {
+    const std::size_t row_bytes = static_cast<std::size_t>(K / 32) * Q8_0_BLOCK_BYTES;
+    #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1 && M >= 16)
+    for (int m = 0; m < M; ++m) {
+        y[m] = vec_dot_q8_0_avx2(w_base + static_cast<std::size_t>(m) * row_bytes, x, K);
+    }
+}
+
+// Fast AVX-VNNI (vpdpbusd) Q5_K x Q8_0 (per-32 activation scale!) dot product.
+inline float vec_dot_q5_k_q8_0_vnni(const uint8_t *row_src, const BlockQ8_0 *xq, int K) noexcept {
+    const int nb = K / 256;
+    const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+    const __m256i v16     = _mm256_set1_epi8(16);
+    const __m256i zero    = _mm256_setzero_si256();
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    float min_acc = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t *bp = row_src + static_cast<std::size_t>(b) * Q5_K_BLOCK_BYTES;
+        uint16_t d_bits = 0, dmin_bits = 0;
+        std::memcpy(&d_bits, bp, 2);
+        std::memcpy(&dmin_bits, bp + 2, 2);
+        const float d    = gguf_f16_to_f32(d_bits);
+        const float dmin = gguf_f16_to_f32(dmin_bits);
+        const uint8_t *scales = bp + 4;
+        const uint8_t *qh     = bp + 16;
+        const uint8_t *qs     = bp + 48;
+        const __m256i qhv     = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(qh));
+        const BlockQ8_0 *xb   = xq + static_cast<std::size_t>(b) * 8ULL;
+
+        float blk_min = 0.0f;
+        uint8_t u1 = 1U, u2 = 2U;
+        for (int g = 0; g < 4; ++g) {
+            uint8_t sc1 = 0, mn1 = 0, sc2 = 0, mn2 = 0;
+            gguf_get_scale_min_k4(2 * g + 0, scales, sc1, mn1);
+            gguf_get_scale_min_k4(2 * g + 1, scales, sc2, mn2);
+
+            const __m256i qv  = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(qs + g * 32));
+            const __m256i vu1 = _mm256_set1_epi8(static_cast<char>(u1));
+            const __m256i vu2 = _mm256_set1_epi8(static_cast<char>(u2));
+            const __m256i h1  = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qhv, vu1), vu1), v16);
+            const __m256i h2  = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qhv, vu2), vu2), v16);
+            const __m256i lo  = _mm256_add_epi8(_mm256_and_si256(qv, mask_0f), h1);
+            const __m256i hi  = _mm256_add_epi8(_mm256_and_si256(_mm256_srli_epi16(qv, 4), mask_0f), h2);
+
+            const BlockQ8_0 &x1 = xb[2 * g + 0];
+            const BlockQ8_0 &x2 = xb[2 * g + 1];
+            const __m256i p1 = _mm256_dpbusd_epi32(zero, lo, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x1.qs)));
+            const __m256i p2 = _mm256_dpbusd_epi32(zero, hi, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x2.qs)));
+
+            acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d * static_cast<float>(sc1) * x1.d), _mm256_cvtepi32_ps(p1), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d * static_cast<float>(sc2) * x2.d), _mm256_cvtepi32_ps(p2), acc1);
+            blk_min += static_cast<float>(mn1) * x1.bias_q4 + static_cast<float>(mn2) * x2.bias_q4;
+
+            u1 = static_cast<uint8_t>(u1 << 2);
+            u2 = static_cast<uint8_t>(u2 << 2);
+        }
+        min_acc += (0.125f * dmin) * blk_min;
+    }
+    return hsum256_ps_qk(_mm256_add_ps(acc0, acc1)) + min_acc;
+}
+
+inline void gemv_q5_k_vnni(const uint8_t *w_base, const float *x, float *y, int M, int K, int num_threads) {
+    alignas(64) BlockQ8_0 xq_stack[512]; // supports up to K = 16384 on stack
+    assert(K / 32 <= 512);
+    quantize_row_q8_0_fast(x, xq_stack, K);
+    const std::size_t row_bytes = static_cast<std::size_t>(K / 256) * Q5_K_BLOCK_BYTES;
+    #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1 && M >= 16)
+    for (int m = 0; m < M; ++m) {
+        y[m] = vec_dot_q5_k_q8_0_vnni(w_base + static_cast<std::size_t>(m) * row_bytes, xq_stack, K);
+    }
+}
+
+// Fast zero-allocation AVX-VNNI IQ4_XS x Q8_0 (per-32 activation scale! Zero vpmulld, zero vpabsb!)
+inline float vec_dot_iq4_xs_q8_0_vnni(const uint8_t *row_src, const BlockQ8_0 *xq, int K) noexcept {
+    const int nb = K / 256;
+    const __m128i m0f_128 = _mm_set1_epi8(0x0F);
+    const __m256i lut     = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i *>(KVALUES_IQ4NL)));
+    const __m256i zero    = _mm256_setzero_si256();
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t *bp = row_src + static_cast<std::size_t>(b) * IQ4_XS_BLOCK_BYTES;
+        uint16_t d_bits = 0, scales_h = 0;
+        std::memcpy(&d_bits, bp, 2);
+        std::memcpy(&scales_h, bp + 2, 2);
+        const float d = gguf_f16_to_f32(d_bits);
+        const uint8_t *scales_l = bp + 4;
+        const uint8_t *qs       = bp + 8;
+        const BlockQ8_0 *xb     = xq + static_cast<std::size_t>(b) * 8ULL;
+
+        for (int ib = 0; ib < 8; ib += 2) {
+            const int ls0 = static_cast<int>(((scales_l[ib / 2] & 0x0FU) | (((scales_h >> (2 * ib)) & 3U) << 4))) - 32;
+            const int ls1 = static_cast<int>(((scales_l[ib / 2] >> 4)    | (((scales_h >> (2 * (ib + 1))) & 3U) << 4))) - 32;
+
+            const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qs + ib * 16));
+            const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qs + (ib + 1) * 16));
+            const __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q0, 4), m0f_128), _mm_and_si128(q0, m0f_128)));
+            const __m256i w1 = _mm256_shuffle_epi8(lut, _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q1, 4), m0f_128), _mm_and_si128(q1, m0f_128)));
+
+            const BlockQ8_0 &x0 = xb[ib + 0];
+            const BlockQ8_0 &x1 = xb[ib + 1];
+            const __m256i p0 = _mm256_dpbusd_epi32(zero, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x0.aqs)),
+                                                   _mm256_sign_epi8(w0, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x0.qs))));
+            const __m256i p1 = _mm256_dpbusd_epi32(zero, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x1.aqs)),
+                                                   _mm256_sign_epi8(w1, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x1.qs))));
+
+            acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d * static_cast<float>(ls0) * x0.d), _mm256_cvtepi32_ps(p0), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d * static_cast<float>(ls1) * x1.d), _mm256_cvtepi32_ps(p1), acc1);
+        }
+    }
+    return hsum256_ps_qk(_mm256_add_ps(acc0, acc1));
+}
+
+inline void gemv_iq4_xs_vnni(const uint8_t *w_base, const float *x, float *y, int M, int K, int num_threads) {
+    alignas(64) BlockQ8_0 xq_stack[512]; // supports up to K = 16384 on stack
+    assert(K / 32 <= 512);
+    quantize_row_q8_0_fast(x, xq_stack, K);
+    const std::size_t row_bytes = static_cast<std::size_t>(K / 256) * IQ4_XS_BLOCK_BYTES;
+    #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1 && M >= 16)
+    for (int m = 0; m < M; ++m) {
+        y[m] = vec_dot_iq4_xs_q8_0_vnni(w_base + static_cast<std::size_t>(m) * row_bytes, xq_stack, K);
+    }
+}
+
 inline void gemv_ggml_avx2(const uint8_t *w_base, uint32_t ggml_type, const float *x, float *y, int M, int K, int num_threads) {
     if (ggml_type == 2)  { gemm_q4_0_vnni_batch(w_base, &x, 1, &y, M, K, num_threads); return; }
+    if (ggml_type == 8)  { gemv_q8_0_vnni(w_base, x, y, M, K, num_threads); return; }
+    if (ggml_type == 12) { gemv_q4_k_vnni(w_base, x, y, M, K, num_threads); return; }
+    if (ggml_type == 13) { gemv_q5_k_vnni(w_base, x, y, M, K, num_threads); return; }
     if (ggml_type == 14) { gemv_q6_k_vnni(w_base, x, y, M, K, num_threads); return; }
+    if (ggml_type == 23) { gemv_iq4_xs_vnni(w_base, x, y, M, K, num_threads); return; }
     const std::size_t row_bytes = ggml_row_bytes(ggml_type, K);
     #pragma omp parallel for schedule(static) num_threads(num_threads)
     for (int m = 0; m < M; ++m) {
